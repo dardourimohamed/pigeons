@@ -17,7 +17,7 @@ use tracing::warn;
 
 use crate::{
     config::Config,
-    protocol::PigeonsProtocol,
+    protocol::{LegacyPigeonsProtocol, PigeonsProtocol},
     session::run_client,
     ssh::{self, dot_ssh_secret_key},
 };
@@ -110,7 +110,11 @@ impl TunnelBuilder {
             tracing::debug!("roost mode: checking for sshd on port {}", home.ssh_port);
             ssh::ensure_local_ssh_server_exists(home.ssh_port).await?;
             let handler = PigeonsProtocol::new(home.ssh_port);
-            router = router.accept(PigeonsProtocol::ALPN, handler);
+            let legacy_handler = LegacyPigeonsProtocol::new(home.ssh_port);
+            router = router
+                .accept(PigeonsProtocol::ALPN, handler)
+                .accept(LegacyPigeonsProtocol::ALPN, legacy_handler);
+
             tracing::info!(
                 "roost accepting connections on ALPN {:?}",
                 str::from_utf8(PigeonsProtocol::ALPN)

@@ -11,6 +11,7 @@ use iroh::{
 };
 use parking_lot::Mutex;
 use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
     sync::{Notify, Semaphore},
     time::{sleep, timeout},
@@ -272,6 +273,70 @@ async fn wait_terminal(session: &Session) {
     let mut terminal = session.engine.terminal.clone();
     if terminal.borrow_and_update().is_none() {
         let _ = terminal.changed().await;
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct LegacyPigeonsProtocol {
+    ssh_port: u16,
+}
+
+impl LegacyPigeonsProtocol {
+    pub(crate) const ALPN: &[u8] = b"/pigeons/0";
+
+    pub(crate) fn new(ssh_port: u16) -> Self {
+        Self { ssh_port }
+    }
+}
+
+impl ProtocolHandler for LegacyPigeonsProtocol {
+    async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+        let peer = connection.remote_id();
+        let (mut send, mut recv) = match connection.accept_bi().await {
+            Ok(streams) => streams,
+            Err(err) => {
+                tracing::debug!(%peer, "roost: legacy stream accept failed: {err}");
+                return Ok(());
+            }
+        };
+        let ssh = match TcpStream::connect(format!("127.0.0.1:{}", self.ssh_port)).await {
+            Ok(ssh) => ssh,
+            Err(err) => {
+                tracing::debug!(%peer, "roost: legacy backend connect failed: {err}");
+                return Ok(());
+            }
+        };
+        ssh.set_nodelay(true).ok();
+        let (mut local_read, mut local_write) = ssh.into_split();
+
+        let local_to_iroh = copy_flush(&mut local_read, &mut send);
+        let iroh_to_local = copy_flush(&mut recv, &mut local_write);
+        let result = tokio::select! {
+            result = local_to_iroh => result,
+            result = iroh_to_local => result,
+        };
+        if let Err(err) = result {
+            tracing::debug!(%peer, "roost: legacy raw copy failed: {err}");
+        }
+        Ok(())
+    }
+}
+
+async fn copy_flush<R, W>(reader: &mut R, writer: &mut W) -> std::io::Result<u64>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut buf = [0u8; 8 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            return Ok(total);
+        }
+        writer.write_all(&buf[..n]).await?;
+        writer.flush().await?;
+        total += n as u64;
     }
 }
 

@@ -1554,7 +1554,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::protocol::PigeonsProtocol;
+    use crate::protocol::{LegacyPigeonsProtocol, PigeonsProtocol};
 
     #[test]
     fn handshake_roundtrip() {
@@ -2431,6 +2431,10 @@ mod tests {
         });
         let router = Router::builder(roost.clone())
             .accept(PigeonsProtocol::ALPN, PigeonsProtocol::new(ssh_port))
+            .accept(
+                LegacyPigeonsProtocol::ALPN,
+                LegacyPigeonsProtocol::new(ssh_port),
+            )
             .spawn();
         (
             EndpointAddr::from_parts(roost.id(), [TransportAddr::Ip(roost_addr)]),
@@ -2635,11 +2639,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn loopback_legacy_raw_echo() {
+        let (roost_addr, accepts, _router) = spawn_roost().await;
+        let (client, _) = bound_loopback_endpoint().await;
+        let connecting = client
+            .connect_with_opts(roost_addr, LegacyPigeonsProtocol::ALPN, Default::default())
+            .await
+            .expect("legacy dial setup failed");
+        let connection = timeout(Duration::from_secs(15), connecting)
+            .await
+            .expect("legacy dial timed out")
+            .expect("legacy dial failed");
+        let (mut send, mut recv) = timeout(Duration::from_secs(15), connection.open_bi())
+            .await
+            .expect("legacy stream timed out")
+            .unwrap();
+        let payload = b"SSH-2.0-legacy\r\n\x00\xff";
+        send.write_all(payload).await.unwrap();
+        send.flush().await.unwrap();
+
+        let mut echoed = vec![0u8; payload.len()];
+        timeout(Duration::from_secs(15), recv.read_exact(&mut echoed))
+            .await
+            .expect("legacy echo timed out")
+            .expect("legacy echo stream closed");
+        assert_eq!(echoed.as_slice(), &payload[..]);
+        assert_eq!(accepts.load(Ordering::Relaxed), 1);
+        connection.close(VarInt::from(0x0Cu32), b"test disconnect");
+    }
+
+    #[tokio::test]
     async fn loopback_wrong_alpn_is_a_protocol_rejection() {
         let (roost_addr, _accepts, _router) = spawn_roost().await;
         let (client, _) = bound_loopback_endpoint().await;
         let connecting = client
-            .connect_with_opts(roost_addr, b"/pigeons/0", Default::default())
+            .connect_with_opts(roost_addr, b"/pigeons/unknown", Default::default())
             .await
             .expect("dial setup failed");
         match timeout(Duration::from_secs(15), connecting)
